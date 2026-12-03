@@ -8,7 +8,10 @@
 # Artifacts, as the repo's feed connection. A PR build and a build of main push nothing. Each
 # build checks the repo's packages against the minimum versions in variable group
 # minimum-versions, and fails from a minimum's deadline on if a package is still below it
-# (CICD-17). A version tag's build releases nothing unless the tag is on main (CICD-13).
+# (CICD-17). A version tag's build releases nothing unless the tag is on main (CICD-13). A repo
+# whose feed connection has a Required template check can pass the refs of this template that the
+# check allows, and each of its builds then fails early if the pipeline's pin isn't one of them, so
+# the PR that moves the pin fails rather than the next release.
 parameters:
   # The image to build in, by digest, and the service connection that pulls it
   - name: image
@@ -36,12 +39,22 @@ parameters:
   - name: feedConnection
     type: string
     default: ''
+  # The refs of this template, such as refs/tags/v3.1.0, that feedConnection's Required template
+  # check allows, separated by spaces, for a repo whose connection has that check
+  - name: feedConnectionTemplateRefs
+    type: string
+    default: ''
 
 stages:
   - stage: ci
     # The minimum versions that builds must reach, which GroundWerk's azdo Terraform sets
     variables:
       - group: minimum-versions
+      # The ref at which the pipeline extends this template, for the step that checks it against
+      # feedConnectionTemplateRefs
+      - ${{ if and(ne(parameters.feedConnection, ''), ne(parameters.feedConnectionTemplateRefs, '')) }}:
+          - name: pinnedTemplateRef
+            value: $[ resources.repositories.templates.ref ]
     jobs:
       - job: build
         displayName: Build, test and scan
@@ -65,6 +78,40 @@ stages:
                   echo "##vso[task.logissue type=error]The pipeline sets packageFeed but not feedConnection: set feedConnection to the service connection that pushes to the feed"
                   exit 1
                 displayName: Check the pipeline sets feedConnection
+
+          # Fails a build whose pin the feed connection's Required template check would refuse, so
+          # the PR that moves the pin fails rather than the next release
+          - ${{ if and(ne(parameters.feedConnection, ''), ne(parameters.feedConnectionTemplateRefs, '')) }}:
+              - bash: |
+                  set -f
+                  count=0
+                  for word in $ALLOWED_REFS; do
+                    count=$((count + 1))
+                    if [ "${word#refs/}" = "$word" ]; then
+                      count=0
+                      break
+                    fi
+                  done
+                  if [ "$count" -eq 0 ]; then
+                    echo "##vso[task.logissue type=error]feedConnectionTemplateRefs must hold refs separated by spaces, such as refs/tags/v3.1.0, and holds something else: check where the pipeline takes it from"
+                    exit 1
+                  fi
+                  if [ "${TEMPLATE_REF#refs/}" = "$TEMPLATE_REF" ]; then
+                    echo "##vso[task.logissue type=error]The step couldn't read the template's ref, which it reads from the pipeline's repository resource named templates"
+                    exit 1
+                  fi
+                  for word in $ALLOWED_REFS; do
+                    if [ "$word" = "$TEMPLATE_REF" ]; then
+                      echo "The pipeline extends this template at $TEMPLATE_REF, which the feed connection allows"
+                      exit 0
+                    fi
+                  done
+                  echo "##vso[task.logissue type=error]The pipeline extends this template at $TEMPLATE_REF, which feedConnectionTemplateRefs doesn't list, so the feed connection's Required template check would refuse the next release. List the tag in that check first, then run this build again."
+                  exit 1
+                displayName: Check the feed connection allows this template's ref
+                env:
+                  TEMPLATE_REF: $(pinnedTemplateRef)
+                  ALLOWED_REFS: ${{ parameters.feedConnectionTemplateRefs }}
 
           # First, so a secret is never built or sent to SonarQube Cloud. A PR build scans each of
           # the PR's commits, so a secret that a later commit removed still fails it, and a build
